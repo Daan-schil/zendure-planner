@@ -1,8 +1,10 @@
 # Zendure planner — Android-prototype
 
-Prototype dat **plant, toont en de Zendure uitleest** (v6), nog geen
-Zendure-aansturing: er wordt niets naar de accu geschreven.
-Tabbladen **Vandaag | Morgen | Instellingen** onderaan, licht thema
+Prototype dat **plant, toont, de Zendure uitleest en (sinds v9) de accu
+automatisch aanstuurt** volgens het plannerplan, via een foreground
+service die ook met scherm uit doorloopt. Op Vandaag staan drie
+modusknoppen: opladen tot max SOC, ontladen tot min SOC en automatische
+aansturing (app-plan). Tabbladen **Vandaag | Morgen | Tests | Instellingen** onderaan, licht thema
 (gebroken wit, warme/rustige kleuren), vier even grote blokken bovenaan.
 Grafieken altijd volledige kalenderdag 00:00-24:00 (kwartierresolutie);
 het plan wordt gerekend vanaf nu (met gemeten SOC) tot morgen 24:00 en
@@ -40,13 +42,13 @@ met nu-lijn.
 2. Open het bestand en sta installatie uit deze bron toe als Android daarom vraagt.
 3. Open de app "Zendure planner" (minSdk 23 / Android 6+).
 
-**Updaten vanaf v1-v5:** installeer `zendure-planner-prototype-v6.apk`
+**Updaten vanaf v1-v7:** installeer `zendure-planner-prototype-v8.apk`
 gewoon over de oude versie heen (niet eerst verwijderen). Zelfde
 pakketnaam (`nl.daan.zendureplanner`), zelfde ondertekening (fingerprint
-geverifieerd identiek aan v5) en zelfde SharedPreferences ("planner"),
+geverifieerd identiek aan v7) en zelfde SharedPreferences ("planner"),
 dus Zonneplan-login, IP-adressen en instellingen blijven behouden
-(nieuwe key in v6 alleen `min_spread_ct`).
-versionCode 6 / versionName 0.6-spread-soc-bars.
+(nieuwe key in v8 alleen `zendure_sn`, het serienummer voor de tests).
+versionCode 8 / versionName 0.8-tests.
 
 ## Instellingen (tabblad Instellingen)
 
@@ -103,6 +105,100 @@ versionCode 6 / versionName 0.6-spread-soc-bars.
   invullen. Daarna haalt de app echte Zonneplan-kwartierprijzen (all-in).
   Vóór login toont de app indicatieve EnergyZero-kwartierprijzen, duidelijk
   gelabeld als "niet Zonneplan".
+
+## Aansturing (v9)
+
+Live bewezen op 31 dec 2026 (v8-tests): `POST /properties/write` werkt
+(HTTP 200), laden 100/200 W stabiel, een setpoint **vervalt niet binnen
+10 minuten** zonder verversing, ontladen bij SOC 9% levert 0 W
+(BMS/minSoc begrenst), en met HEMS aan worden commando's genegeerd —
+met HEMS uit volgt de accu ze exact. De eenmalige tests zijn daarom in
+v9 verwijderd; het Tests-tabblad houdt alleen de verbindingstest,
+noodstop, logboek en het uitvallog over.
+
+**Modusknoppen** staan bovenaan **Vandaag** (dagelijks gebruik, geen
+test): *Opladen tot max SOC*, *Ontladen tot min SOC* (beide met het
+instelbare handmatige vermogen, default 800 W) en *Automatische
+aansturing (app-plan)*. Handmatige modus blijft actief tot het doel
+bereikt is — dan schakelt de app zelf terug naar automatisch en logt
+dat — of tot je automatisch kiest. De actieve modus en status zijn
+altijd zichtbaar op Vandaag en in de notificatie. Er is ook een
+stopknop (0 W) en op Tests een noodstop die de aansturing uitzet.
+
+**Regellus** (`ControlService` + `Regulator.java`, elke ~10 s):
+P1 + Zendure uitlezen, setpoint bepalen, alleen sturen bij wijziging
+> 20 W of verversen elke 60 s. Automatisch: plan is leidend (netladen
+alleen als het plan dat zegt, dus spreiding > drempel en onvoldoende
+zon); zonladen beperkt tot het werkelijke zonne-overschot; ontladen
+beperkt tot het werkelijke verbruikstekort (nul-op-de-meter, geen
+onnodige teruglevering); een onverwacht zonne-overschot gaat altijd
+eerst de accu in. Dode band ±20 W, traag bijregelen (max 200 W stap
+per cyclus zodra er gestuurd wordt), minimumtijd 60 s tussen
+richtingwissels, harde cap 800 W, SOC-grenzen uit de instellingen
+(min default 10%, max default 95%).
+
+**Veiligheid in lagen:** (1) apparaatgrenzen `minSoc`/`socSet` worden
+bij start en bij wijziging van instellingen persistent op de accu zelf
+gezet (`smartMode:0`, schaal tienden van procenten: 100 = 10%,
+950 = 95% — schaal uit open-source bronnen, nog niet live bevestigd dat
+de accu ze zo overneemt; de app logt wat hij stuurt); (2) elke start
+stuurt als eerste actie 0 W; (3) watchdog: P1-data of Zendure > 30 s
+onbereikbaar = 0 W en pauzeren tot data terug is; (4)
+afwijkingsdetectie: wijkt gemeten vermogen structureel af van het
+commando (mogelijk HEMS weer aan), dan stopt de aansturing met een
+melding in plaats van ertegenin te regelen; (5) stoppen van de service
+stuurt 0 W.
+
+**Foreground service + reboot:** de aansturing draait als foreground
+service (notificatie met modus/setpoint/SOC), start automatisch na een
+reboot als hij aan stond, en herstart via START_STICKY als Android hem
+doodt. Zet batterij-optimalisatie voor de app uit (knop bij
+Instellingen) om doden te voorkomen. Eerste gebruik: installeer over
+v8 heen, laat HEMS uit staan, zet batterij-optimalisatie uit, kies op
+Vandaag een modus en sta notificaties toe.
+
+**Uitvallog** (Tests-tabblad): de service schrijft elke minuut een
+hartslag weg; bij elke start wordt een gat > 2 min als uitval gelogd
+met duur, plus de startreden (handmatig/reboot/crash-herstart/
+watchdog). Crashes worden met stacktrace weggeschreven vóór de app
+sterft. Tellers: starts/herstarts/crashes/totale uitvaltijd over de
+laatste 7 en 30 dagen, laatste 20 gebeurtenissen, deelknop.
+
+Commando's: `POST /properties/write` met
+`{"sn":<serienummer>,"properties":{...}}` (laden `smartMode:1, acMode:1,
+outputLimit:0, inputLimit:<W>`; ontladen `acMode:2, inputLimit:0,
+outputLimit:<W>`; idle `acMode:2`, beide limieten 0; grenzen
+`smartMode:0, minSoc:<tienden>, socSet:<tienden>`). Serienummer komt
+uit het `sn`-veld van `/properties/report` (live bevestigd aanwezig).
+**Nog live te verifiëren:** of de accu minSoc/socSet in tienden
+overneemt zoals gestuurd, en hoe de foreground service zich houdt op
+de oude telefoon (Android-versie, batterij-optimalisatie, reboot-start).
+
+**Regellog (v10, alleen meten — regeling ongewijzigd):** elke regellus
+(~10 s) tijdens actieve aansturing (automatisch én handmatig) wordt als
+CSV-regel vastgelegd in `regellog-YYYY-MM-DD.csv` in de app-bestandsmap,
+rollend 7 dagen bewaard, oudere bestanden automatisch verwijderd.
+Kolommen: `timestamp_ms,datetime,mode,active,p1_net_w,solar_w,
+solar_source,setpoint_w,battery_w,soc_pct`. Tekens: `p1_net_w` positief
+= afname, negatief = teruglevering; `setpoint_w`/`battery_w` positief =
+laden; `solar_w` = productie (zonmeter meldt teruglevering negatief,
+dus productie = `-active_power_w`, kan 's nachts licht negatief zijn;
+`solar_source` = `meter`/`zendure`/`none`). `active=0` markeert
+watchdog-pauzecycli. Schrijven gebeurt gebufferd op een eigen thread
+(flush elke ~60 s en bij stoppen service); ook de zonmeter-uitlezing
+voor het log zit op die thread, zodat loggen de regellus nooit
+vertraagt en logfouten de aansturing nooit breken. Op het
+Tests-tabblad staat een samenvatting over de laatste 24 uur en vandaag
+(alleen actieve cycli: aantal cycli, gemiddelde absolute afwijking van
+nul, import-/export-Wh geïntegreerd over cyclusduur met max 60 s per
+stap, % cycli binnen ±50 W, gemiddelde SOC) en deelknoppen voor de CSV
+van vandaag en gisteren. Delen loopt via een eigen minimale
+ContentProvider (`RegellogProvider`, authority
+`nl.daan.zendureplanner.regellog`) omdat androidx FileProvider niet in
+de handmatige build zit; alleen `regellog-*.csv` is deelbaar, met
+tijdelijke leesrechten per intent. Doel: nulmeting van het
+regelgedrag (live pendelt het P1-net ±150 W door regelvertraging)
+vóór tuning zoals snellere lus of zonmeter-feedforward.
 
 ## Planner-regels
 
@@ -187,15 +283,14 @@ Beslissing-kaart toont de gevonden spreiding en de reden van het plan.
     (officiële Zendure/zenSDK-repo + community-voorbeelden).
   Parser is defensief: ontbrekende/onbekende velden geven geen crash, de UI
   toont dan wat er wél herkend is.
-- **Volgende stap (aansturing, nog niet geïmplementeerd)** — onderzoek uit
-  dezelfde bronnen: `POST /properties/write` met JSON
-  `{"sn": "<serienummer>", "properties": {...}}` (officieel zenSDK).
-  Laden: `{"smartMode":1,"acMode":1,"outputLimit":0,"inputLimit":<W>}`;
+- **Aansturing (v8, alleen handmatige tests)** — `POST /properties/write`
+  met JSON `{"sn": "<serienummer>", "properties": {...}}` (officieel
+  zenSDK). Laden: `{"smartMode":1,"acMode":1,"outputLimit":0,"inputLimit":<W>}`;
   ontladen: `{"smartMode":1,"acMode":2,"inputLimit":0,"outputLimit":<W>}`;
-  idle: `acMode:2, outputLimit:0`. `smartMode:1` houdt setpoints in RAM
+  idle: `acMode:2`, beide limieten 0. `smartMode:1` houdt setpoints in RAM
   i.p.v. flash (flash-slijtage bij frequente writes). Eén controller tegelijk:
-  Zendure HEMS/ZENKI uitzetten voor het apparaat. Eerst live uitlezen
-  verifiëren, dan pas schrijven.
+  Zendure HEMS/ZENKI uitzetten voor het apparaat. Formaat en gedrag nog
+  niet live geverifieerd; zie Tests-sectie hierboven.
 - **Werkelijke data (actuals)**: zolang de app open is logt hij per
   kwartier het gemiddelde van SOC %, netto accuvermogen (Zendure, elke
   45 s), zonneopbrengst (`solarInputPower`) en netvermogen (P1
@@ -223,8 +318,6 @@ Beslissing-kaart toont de gevonden spreiding en de reden van het plan.
 
 ## Bouwen
 
-> Let op: `gradle/wrapper/gradle-wrapper.jar` ontbreekt in deze repository (binair bestand). Herstel met `gradle wrapper` of open het project in Android Studio.
-
 Normaal: `./gradlew :app:assembleDebug` (Gradle 8.7, AGP 8.5.2, compileSdk 34,
 minSdk 23, Java 8-broncode, geen AndroidX, geen externe dependencies).
 In de huidige bouwomgeving (weinig RAM) sterft de Gradle-daemon; daar is
@@ -251,3 +344,17 @@ drempel-validatie klemmen/fallback; planlijn 0 op nullijn vs NaN
 buiten horizon + soorten; SOC-schaal 0% op 0 W).
 36/36 groen in v7 (geijkte zon-coefficienten plausibel + correctiefactor
 schaalt lineair; Open-Meteo-tests bijgewerkt naar geijkte formule).
+47/47 groen in v8 (commando-JSON laden/ontladen/idle + cap toen 400 W,
+SOC-vrijgave vol/leeg, verouderde-data-beslissing, afwijkingsdetectie
+normaal/tweede-controller/tegengesteld/geen-respons/uitschieter,
+vervalmeting incl. nooit-gestart, sn-parsing).
+63/63 groen in v9 (regellus: handmatig laden/ontladen + doel bereikt,
+cap 800 W, plan netladen/zonladen begrensd op overschot, ontladen
+begrensd op tekort, onverwacht overschot opslaan, dode band, traag
+bijregelen, richtingwissel-wachttijd, SOC-grenzen; uitvallog:
+gatherkenning, tellers 7/30 dagen, round-trip; socSet/minSoc
+schaalconversie + grenzen-JSON; modus-parsing).
+70/70 groen in v10 (regellog: CSV round-trip incl. lege zon en
+watchdog-vlag, samenvatting gem. |net|/import-/export-Wh/% binnen
+±50 W/gem. SOC, alleen-actieve-cycli- en vensterfilter, gat-cap 60 s,
+7-dagen-opschoning, schrijver appendt met één header).

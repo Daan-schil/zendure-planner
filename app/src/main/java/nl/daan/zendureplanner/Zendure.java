@@ -7,7 +7,8 @@ import java.util.Locale;
 
 /**
  * Lokale zenSDK-API van de Zendure SolarFlow: GET http://<ip>/properties/report
- * Alleen uitlezen; deze klasse stuurt niets aan (geen /properties/write).
+ * Deze klasse leest alleen uit; schrijven (alleen handmatige tests, v8)
+ * zit in Control.java.
  *
  * Veldnamen/semantiek geverifieerd tegen open-source bronnen (zie README):
  * - Zendure/zenSDK (officieel): GET /properties/report, POST /properties/write
@@ -38,6 +39,7 @@ public class Zendure {
     public int outputLimitW = -1;
     public int packCount = -1;
     public String product = null;
+    public String sn = null;                    // root.sn (serienummer, voor /properties/write)
     public long fetchedAtMs = 0;
 
     /** Netto accuvermogen: positief = laden, negatief = ontladen. */
@@ -59,6 +61,12 @@ public class Zendure {
         Zendure z = new Zendure();
         z.product = root.optString("product", null);
         if (z.product != null && z.product.isEmpty()) z.product = null;
+        z.sn = root.optString("sn", null);
+        if (z.sn != null && z.sn.trim().isEmpty()) z.sn = null;
+        if (z.sn == null) { // defensief: sn kan ook in properties zitten
+            z.sn = p.optString("sn", null);
+            if (z.sn != null && z.sn.trim().isEmpty()) z.sn = null;
+        }
         z.socPercent = num(p, "electricLevel");
         z.chargeW = num(p, "outputPackPower");
         z.dischargeW = num(p, "packInputPower");

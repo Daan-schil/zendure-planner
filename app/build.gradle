@@ -1,0 +1,26 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'nl.daan.zendureplanner'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'nl.daan.zendureplanner'
+        minSdk 23
+        targetSdk 34
+        versionCode 10
+        versionName '0.10-regellog'
+    }
+    buildTypes {
+        debug { minifyEnabled false }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    // org.json is in android.jar but stubbed on JVM; use real jar for unit tests only
+    testImplementation 'org.json:json:20240303'
+}

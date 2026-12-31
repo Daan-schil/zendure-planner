@@ -18,7 +18,7 @@ if [ -f "$OUT/res.zip" ]; then RES="$OUT/res.zip"; else RES=""; fi
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT" $RES \
-  --min-sdk-version 23 --target-sdk-version 34 --version-code 7 --version-name 0.7-solar-calibrated
+  --min-sdk-version 23 --target-sdk-version 34 --version-code 10 --version-name 0.10-regellog
 
 # Java compileren (tegen android.jar; org.json zit daarin)
 find app/src/main/java "$OUT" -name '*.java' > "$OUT/sources.txt"

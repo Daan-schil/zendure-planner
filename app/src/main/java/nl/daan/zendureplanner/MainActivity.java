@@ -1,10 +1,17 @@
 package nl.daan.zendureplanner;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -27,14 +34,17 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Zendure planner v3: tabbladen Vandaag | Morgen | Instellingen, licht thema.
- * Grafieken altijd volledige kalenderdag 00:00-24:00. Vandaag toont naast
- * verwacht/gepland (gestippeld) ook werkelijk (doorgetrokken, gelogd zolang
- * de app open is). Stuurt niets aan.
+ * Zendure planner v9: tabbladen Vandaag | Morgen | Tests | Instellingen,
+ * licht thema. Grafieken altijd volledige kalenderdag 00:00-24:00. Vandaag
+ * toont naast verwacht/gepland (gestippeld) ook werkelijk (doorgetrokken).
+ * De automatische aansturing draait in ControlService (foreground service,
+ * ook met scherm uit); op Vandaag staan de drie modusknoppen (opladen tot
+ * max SOC / ontladen tot min SOC / automatisch app-plan). Het Tests-tabblad
+ * bevat alleen nog de verbindingstest, noodstop, logboek en uitvallog.
  */
 public class MainActivity extends Activity {
     private static final TimeZone TZ = DayUtil.TZ;
-    private static final int TAB_TODAY = 0, TAB_TOMORROW = 1, TAB_SETTINGS = 2;
+    private static final int TAB_TODAY = 0, TAB_TOMORROW = 1, TAB_TESTS = 2, TAB_SETTINGS = 3;
     private SharedPreferences prefs;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -42,11 +52,20 @@ public class MainActivity extends Activity {
     private int tab = TAB_TODAY;
 
     private LinearLayout dayContent;
-    private ScrollView dayScroll, settingsScroll;
-    private TextView[] tabButtons = new TextView[3];
+    private ScrollView dayScroll, settingsScroll, testsScroll;
+    private TextView[] tabButtons = new TextView[4];
+    private TextView testStatusView, testLogView;
+    private Button emergencyStopButton;
+    private TextView outageView;
+    private TextView regellogView;
+    private final StringBuilder testLog = new StringBuilder();
+    private volatile boolean testRunning = false;
+    private volatile boolean testStopRequested = false;
+    private volatile String testStopReason = "";
     private TextView statusView, zendureTestView, solarMeterTestView;
-    private EditText ipField, zendureIpField, solarMeterIpField, latField, lonField, kwpField, decField, azField;
-    private EditText startSocField, minSocField, exportField, solarFactorField, minSpreadField;
+    private EditText ipField, zendureIpField, zendureSnField, solarMeterIpField, latField, lonField, kwpField, decField, azField;
+    private EditText startSocField, minSocField, maxSocField, manualPowerField;
+    private EditText exportField, solarFactorField, minSpreadField;
     private EditText emailField, otpField;
 
     private Forecast forecast;
@@ -74,6 +93,7 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
         density = getResources().getDisplayMetrics().density;
         prefs = getSharedPreferences("planner", MODE_PRIVATE);
+        AppLog.installCrashHandler(this);
         actuals = Actuals.parse(prefs.getString("actuals_v1", ""));
         actuals.prune(System.currentTimeMillis());
         buildUi();
@@ -88,6 +108,8 @@ public class MainActivity extends Activity {
         ui.postDelayed(zendurePollLoop, 45000);
     }
     @Override protected void onPause() {
+        // Aansturing draait in de foreground service en gaat gewoon door
+        // als de app naar de achtergrond gaat.
         super.onPause();
         ui.removeCallbacks(pollLoop);
         ui.removeCallbacks(zendurePollLoop);
@@ -165,7 +187,7 @@ public class MainActivity extends Activity {
         TextView title = label("Zendure planner", 26, true, ChartView.TEXT);
         title.setPadding(0, 0, 0, 0);
         header.addView(title);
-        TextView sub = label("Plan voor vandaag en morgen · stuurt niets aan",
+        TextView sub = label("Plan voor vandaag en morgen · aansturing via app-plan",
                 13, false, ChartView.MUTED);
         sub.setPadding(0, dp(2), 0, 0);
         header.addView(sub);
@@ -188,6 +210,12 @@ public class MainActivity extends Activity {
         settingsScroll.addView(buildSettings());
         settingsScroll.setVisibility(View.GONE);
         content.addView(settingsScroll);
+
+        testsScroll = new ScrollView(this);
+        testsScroll.setBackgroundColor(ChartView.BG);
+        testsScroll.addView(buildTests());
+        testsScroll.setVisibility(View.GONE);
+        content.addView(testsScroll);
         root.addView(content);
 
         root.addView(buildTabBar());
@@ -200,8 +228,8 @@ public class MainActivity extends Activity {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setBackgroundColor(ChartView.CARD);
         bar.setPadding(dp(8), dp(6), dp(8), dp(10));
-        String[] names = {"Vandaag", "Morgen", "Instellingen"};
-        for (int i = 0; i < 3; i++) {
+        String[] names = {"Vandaag", "Morgen", "Tests", "Instellingen"};
+        for (int i = 0; i < 4; i++) {
             final int idx = i;
             TextView t = new TextView(this);
             t.setText(names[i]);
@@ -224,14 +252,16 @@ public class MainActivity extends Activity {
     private void selectTab(int idx) {
         tab = idx;
         updateTabBar();
-        boolean settings = idx == TAB_SETTINGS;
-        settingsScroll.setVisibility(settings ? View.VISIBLE : View.GONE);
-        dayScroll.setVisibility(settings ? View.GONE : View.VISIBLE);
-        if (!settings) refreshDay();
+        settingsScroll.setVisibility(idx == TAB_SETTINGS ? View.VISIBLE : View.GONE);
+        testsScroll.setVisibility(idx == TAB_TESTS ? View.VISIBLE : View.GONE);
+        dayScroll.setVisibility(idx == TAB_TODAY || idx == TAB_TOMORROW
+                ? View.VISIBLE : View.GONE);
+        if (idx == TAB_TODAY || idx == TAB_TOMORROW) refreshDay();
+        if (idx == TAB_TESTS) updateTestsView();
     }
 
     private void updateTabBar() {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             boolean sel = i == tab;
             GradientDrawable d = new GradientDrawable();
             d.setCornerRadius(dp(12));
@@ -281,10 +311,18 @@ public class MainActivity extends Activity {
         root.addView(ipField);
         root.addView(label("IP-adres Zendure (numeriek, bijv. 192.168.1.60). "
                 + "Lokale API aanzetten: HEMS toevoegen in de Zendure-app, "
-                + "daarna de app verlaten. Alleen uitlezen, geen aansturing.",
+                + "daarna de app verlaten. Voor aansturing moet HEMS voor dit "
+                + "apparaat uit staan, anders worden commando's genegeerd.",
                 12, false, ChartView.MUTED));
         zendureIpField = field("192.168.x.x", prefs.getString("zendure_ip", ""), false);
         root.addView(zendureIpField);
+        root.addView(label("Serienummer Zendure (nodig voor aansturing; "
+                + "wordt automatisch ingevuld zodra de uitlezing een sn-veld "
+                + "teruggeeft, anders handmatig invullen — staat op het apparaat "
+                + "en in de Zendure-app)",
+                12, false, ChartView.MUTED));
+        zendureSnField = field("serienummer", prefs.getString("zendure_sn", ""), false);
+        root.addView(zendureSnField);
         root.addView(button("Verbinding testen (Zendure)", false,
                 new View.OnClickListener() {
                     public void onClick(View v) { testZendure(); }
@@ -336,6 +374,16 @@ public class MainActivity extends Activity {
         startSocField = field("50", prefs.getString("start_soc", "50"), true);
         minSocField = field("10", prefs.getString("min_soc", "10"), true);
         root.addView(startSocField); root.addView(minSocField);
+        root.addView(label("Maximum-SOC (%) — harde bovengrens voor laden, "
+                + "wordt ook als socSet op de accu zelf gezet",
+                12, false, ChartView.MUTED));
+        maxSocField = field("95", prefs.getString("max_soc", "95"), true);
+        root.addView(maxSocField);
+        root.addView(label("Vermogen handmatig laden/ontladen (W, max 800) — "
+                + "voor de knoppen op Vandaag",
+                12, false, ChartView.MUTED));
+        manualPowerField = field("800", prefs.getString("manual_power_w", "800"), true);
+        root.addView(manualPowerField);
         root.addView(label("Teruglevering: ct/kWh onder importprijs (0 = gelijk)",
                 12, false, ChartView.MUTED));
         exportField = field("0", prefs.getString("export_discount", "0"), true);
@@ -346,6 +394,16 @@ public class MainActivity extends Activity {
                 12, false, ChartView.MUTED));
         minSpreadField = field("20", prefs.getString("min_spread_ct", "20"), true);
         root.addView(minSpreadField);
+        root.addView(label("Aansturing op de achtergrond", 17, true, ChartView.TEXT));
+        root.addView(label("De aansturing draait als foreground service en "
+                + "start automatisch na een reboot. Android kan hem alsnog "
+                + "stoppen bij batterij-optimalisatie; zet die voor deze app "
+                + "uit via onderstaande knop (één keer toestaan).",
+                12, false, ChartView.MUTED));
+        root.addView(button("Batterij-optimalisatie uitzetten voor deze app", false,
+                new View.OnClickListener() {
+                    public void onClick(View v) { requestBatteryExemption(); }
+                }));
         root.addView(button("Instellingen opslaan", true,
                 new View.OnClickListener() {
                     public void onClick(View v) { saveSettings(); }
@@ -354,7 +412,8 @@ public class MainActivity extends Activity {
         TextView foot = label("Aanname: verbruiksprofiel is de netto afname van ma 21 dec "
                 + "(winterdag, nauwelijks zon) en wordt als bruto verbruik benaderd. "
                 + "Accu 5,1 kWh, max 800 W, RTE 80% (laadefficiëntie 0,8). "
-                + "Werkelijke data wordt alleen gelogd zolang de app open is.",
+                + "Aansturing draait in de achtergrondservice; werkelijke "
+                + "grafiekdata wordt alleen gelogd zolang de app open is.",
                 11, false, ChartView.MUTED);
         root.addView(foot);
         return root;
@@ -378,6 +437,7 @@ public class MainActivity extends Activity {
                 .putString("min_spread_ct", String.valueOf(newSpread))
                 .putString("p1_ip", ipField.getText().toString().trim())
                 .putString("zendure_ip", zendureIpField.getText().toString().trim())
+                .putString("zendure_sn", zendureSnField.getText().toString().trim())
                 .putString("solar_meter_ip", solarMeterIpField.getText().toString().trim())
                 .putString("lat", clean(latField)).putString("lon", clean(lonField))
                 .putString("kwp", clean(kwpField)).putString("dec", clean(decField))
@@ -385,6 +445,8 @@ public class MainActivity extends Activity {
                 .putString("solar_correction", clean(solarFactorField))
                 .putString("start_soc", clean(startSocField))
                 .putString("min_soc", clean(minSocField))
+                .putString("max_soc", clean(maxSocField))
+                .putString("manual_power_w", clean(manualPowerField))
                 .putString("export_discount", clean(exportField))
                 .apply();
         setStatus("Instellingen opgeslagen.");
@@ -580,6 +642,13 @@ public class MainActivity extends Activity {
                     ui.post(new Runnable() {
                         public void run() {
                             zendure = z;
+                            if (z.sn != null && !z.sn.equals(
+                                    prefs.getString("zendure_sn", ""))) {
+                                prefs.edit().putString("zendure_sn", z.sn).apply();
+                                if (zendureSnField != null)
+                                    zendureSnField.setText(z.sn);
+                            }
+                            updateTestsView();
                             actuals.recordZendure(z.fetchedAtMs,
                                     z.hasSoc() ? z.socPercent : Double.NaN,
                                     z.netPowerW(), z.solarInputW);
@@ -923,7 +992,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshDay() {
-        if (dayContent == null || tab == TAB_SETTINGS) return;
+        if (dayContent == null || tab == TAB_SETTINGS || tab == TAB_TESTS) return;
         boolean isToday = tab == TAB_TODAY;
         Planner.Result[] planOut = new Planner.Result[1];
         double[] startSocOut = new double[1];
@@ -985,6 +1054,7 @@ public class MainActivity extends Activity {
             TextView live = label(liveP1Text, 13, false, ChartView.MUTED);
             live.setPadding(dp(3), dp(8), 0, 0);
             dayContent.addView(live);
+            dayContent.addView(modeCard());
         }
 
         boolean tomorrowPricesKnown = DayUtil.pricesComplete(prices, days[1].start);
@@ -1223,7 +1293,530 @@ public class MainActivity extends Activity {
         dayContent.addView(c);
     }
 
-    // ---------------- helpers ----------------
+
+    // ---------------- Tests-tabblad (v8, handmatige sturing) ----------------
+    // Eerste echte sturing, uitsluitend handmatig: elke test start met een
+    // bevestigingsdialoog, heeft vaste max duur/vermogen (cap 400 W in
+    // Control), ververst het setpoint elke ~10 s (behalve vervaltest),
+    // eindigt altijd met een 0 W-commando en logt alles met tijdstempels.
+    // Noodstop is zichtbaar tijdens elke sturingstest. Verlaten van het
+    // tabblad of app naar achtergrond stopt de test direct (0 W).
+    // GEEN automatische planner-sturing, geen achtergrondservice.
+
+
+    // ---------------- Aansturing: modusknoppen ----------------
+
+    /**
+     * Drie modusknoppen prominent bovenaan Vandaag (niet op Tests: dit is
+     * dagelijks gebruik, geen test). Actieve modus is altijd zichtbaar.
+     */
+    private LinearLayout modeCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(cardBg());
+        card.setPadding(dp(16), dp(12), dp(16), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(12), 0, 0);
+        card.setLayoutParams(lp);
+        card.addView(label("Aansturing", 17, true, ChartView.TEXT));
+        boolean enabled = prefs.getBoolean("control_enabled", false);
+        Regulator.Mode mode = Regulator.modeFromString(
+                prefs.getString("control_mode", "AUTO"));
+        String status = enabled
+                ? "Actief: " + Regulator.modeLabel(mode)
+                        + (prefs.getString("control_status", "").isEmpty() ? ""
+                                : "\n" + prefs.getString("control_status", ""))
+                : "Aansturing staat uit. Kies een modus om te starten.";
+        card.addView(label(status, 13, false, ChartView.MUTED));
+        int manualW = (int) clamp(prefDouble("manual_power_w", 800), 0, 800);
+        card.addView(button("Opladen tot max SOC (" + manualW + " W)",
+                enabled && mode == Regulator.Mode.CHARGE_MAX,
+                new View.OnClickListener() {
+                    public void onClick(View v) { setMode(Regulator.Mode.CHARGE_MAX); }
+                }));
+        card.addView(button("Ontladen tot min SOC (" + manualW + " W)",
+                enabled && mode == Regulator.Mode.DISCHARGE_MIN,
+                new View.OnClickListener() {
+                    public void onClick(View v) { setMode(Regulator.Mode.DISCHARGE_MIN); }
+                }));
+        card.addView(button("Automatische aansturing (app-plan)",
+                enabled && mode == Regulator.Mode.AUTO,
+                new View.OnClickListener() {
+                    public void onClick(View v) { setMode(Regulator.Mode.AUTO); }
+                }));
+        if (enabled) {
+            card.addView(button("Aansturing stoppen (0 W)", false,
+                    new View.OnClickListener() {
+                        public void onClick(View v) { stopControl(); }
+                    }));
+        }
+        return card;
+    }
+
+    private void setMode(Regulator.Mode mode) {
+        prefs.edit().putString("control_mode", mode.name())
+                .putBoolean("control_enabled", true).apply();
+        AppLog.appendEvent(this, "INFO",
+                "modus gekozen: " + Regulator.modeLabel(mode));
+        requestNotificationPermission();
+        ControlService.start(this, "handmatig gestart");
+        logTest("Modus: " + Regulator.modeLabel(mode) + " (service gestart).");
+        refreshDay();
+    }
+
+    private void stopControl() {
+        prefs.edit().putBoolean("control_enabled", false).apply();
+        ControlService.stop(this);
+        logTest("Aansturing gestopt door gebruiker (service stuurt 0 W).");
+        refreshDay();
+    }
+
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                requestPermissions(
+                        new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private void requestBatteryExemption() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && Build.VERSION.SDK_INT >= 23
+                    && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                new AlertDialog.Builder(this).setTitle("Al uitgeschakeld")
+                        .setMessage("Batterij-optimalisatie staat al uit voor "
+                                + "deze app; de aansturing kan ongehinderd "
+                                + "doorlopen.")
+                        .setPositiveButton("OK", null).show();
+                return;
+            }
+            Intent i = new Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            new AlertDialog.Builder(this).setTitle("Handmatig instellen")
+                    .setMessage("Open Android-instellingen > Apps > Zendure "
+                            + "planner > Batterij en kies 'Onbeperkt' / "
+                            + "'Niet optimaliseren'.")
+                    .setPositiveButton("OK", null).show();
+        }
+    }
+
+    private LinearLayout buildTests() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(14), dp(8), dp(14), dp(24));
+        root.addView(label("Tests & logboeken", 17, true, ChartView.TEXT));
+        root.addView(label("De eenmalige sturingstests uit v8 zijn verwijderd "
+                + "(live bewezen op 31 dec 2026: sturen werkt, setpoint "
+                + "vervalt niet binnen 10 min, BMS begrenst bij leeg). "
+                + "Aansturing zelf zit op Vandaag. Voorwaarde blijft: HEMS "
+                + "voor dit apparaat uit in de Zendure-app, geen "
+                + "ZENKI-regels, Zendure-app gesloten — er mag maar één "
+                + "controller sturen.",
+                12, false, ChartView.MUTED));
+        testStatusView = label("", 13, false, ChartView.MUTED);
+        root.addView(testStatusView);
+
+        emergencyStopButton = button("NOODSTOP — aansturing uit, direct 0 W", true,
+                new View.OnClickListener() {
+                    public void onClick(View v) { emergencyStop(); }
+                });
+        GradientDrawable red = new GradientDrawable();
+        red.setCornerRadius(dp(12));
+        red.setColor(Color.rgb(178, 44, 36));
+        emergencyStopButton.setBackground(red);
+        root.addView(emergencyStopButton);
+
+        root.addView(button("Verbindingstest (alleen lezen)", false,
+                new View.OnClickListener() {
+                    public void onClick(View v) { runConnectionTest(); }
+                }));
+
+        root.addView(label("Uitvallog", 17, true, ChartView.TEXT));
+        root.addView(label("De aansturingsservice schrijft elke minuut een "
+                + "hartslag weg. Bij elke start wordt een gat van meer dan "
+                + "2 minuten als uitval gelogd, met startreden "
+                + "(handmatig/reboot/crash-herstart/watchdog) en crashes "
+                + "met stacktrace.",
+                12, false, ChartView.MUTED));
+        outageView = label("", 13, false, ChartView.TEXT);
+        root.addView(outageView);
+        root.addView(button("Uitvallog delen", false,
+                new View.OnClickListener() {
+                    public void onClick(View v) { shareOutageLog(); }
+                }));
+        root.addView(button("Uitvallog wissen", false,
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        AppLog.clearEvents(MainActivity.this);
+                        updateTestsView();
+                    }
+                }));
+
+        root.addView(label("Regellog (nulmeting)", 17, true, ChartView.TEXT));
+        root.addView(label("Elke regellus (~10 s) wordt vastgelegd in een "
+                + "CSV per dag: P1-netvermogen, zon, setpoint, gemeten "
+                + "accuvermogen en SOC. Alleen meten, de regeling is "
+                + "ongewijzigd. Bewaartermijn 7 dagen. Deel na een dag "
+                + "de CSV van vandaag/gisteren voor analyse.",
+                12, false, ChartView.MUTED));
+        regellogView = label("", 13, false, ChartView.TEXT);
+        root.addView(regellogView);
+        root.addView(button("Regellog CSV delen (vandaag)", false,
+                new View.OnClickListener() {
+                    public void onClick(View v) { shareRegellog(0); }
+                }));
+        root.addView(button("Regellog CSV delen (gisteren)", false,
+                new View.OnClickListener() {
+                    public void onClick(View v) { shareRegellog(1); }
+                }));
+
+        root.addView(label("Logboek", 17, true, ChartView.TEXT));
+        root.addView(button("Logboek delen", false,
+                new View.OnClickListener() {
+                    public void onClick(View v) { shareTestLog(); }
+                }));
+        root.addView(button("Logboek wissen", false,
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        synchronized (testLog) { testLog.setLength(0); }
+                        if (testLogView != null) testLogView.setText("");
+                    }
+                }));
+        testLogView = label("", 12, false, ChartView.TEXT);
+        testLogView.setTypeface(Typeface.MONOSPACE);
+        root.addView(testLogView);
+        return root;
+    }
+
+    private void updateTestsView() {
+        if (testStatusView == null) return;
+        double soc = measuredSocPercent();
+        String sn = prefs.getString("zendure_sn", "");
+        boolean enabled = prefs.getBoolean("control_enabled", false);
+        Regulator.Mode mode = Regulator.modeFromString(
+                prefs.getString("control_mode", "AUTO"));
+        testStatusView.setText("SOC: " + (Double.isNaN(soc)
+                        ? "onbekend (Zendure niet verbonden)"
+                        : String.format(Locale.ROOT, "%.0f%%", soc))
+                + " · Serienummer: " + (sn == null || sn.isEmpty()
+                        ? "nog onbekend (wordt opgehaald bij uitlezen, of vul in bij Instellingen)"
+                        : sn)
+                + "\nAansturing: " + (enabled
+                        ? "aan — " + Regulator.modeLabel(mode) : "uit")
+                + (prefs.getString("control_status", "").isEmpty() ? ""
+                        : "\n" + prefs.getString("control_status", "")));
+        if (outageView != null) {
+            java.util.List<OutageLog.Event> events = AppLog.readEvents(this);
+            long now = System.currentTimeMillis();
+            OutageLog.Counters c7 = OutageLog.counters(events, now, 7);
+            OutageLog.Counters c30 = OutageLog.counters(events, now, 30);
+            StringBuilder sb = new StringBuilder();
+            sb.append(String.format(Locale.ROOT,
+                    "Laatste 7 dagen: %d starts, %d herstarts, %d crashes, "
+                            + "uitvaltijd %s\n",
+                    c7.starts, c7.restarts, c7.crashes,
+                    OutageLog.fmtDuration(c7.outageMs)));
+            sb.append(String.format(Locale.ROOT,
+                    "Laatste 30 dagen: %d starts, %d herstarts, %d crashes, "
+                            + "uitvaltijd %s",
+                    c30.starts, c30.restarts, c30.crashes,
+                    OutageLog.fmtDuration(c30.outageMs)));
+            java.util.List<OutageLog.Event> last = OutageLog.last(events, 20);
+            if (!last.isEmpty()) {
+                sb.append("\n\nLaatste gebeurtenissen:");
+                SimpleDateFormat f = new SimpleDateFormat("d MMM HH:mm", Locale.ROOT);
+                f.setTimeZone(TZ);
+                for (OutageLog.Event e : last) {
+                    sb.append("\n").append(f.format(new java.util.Date(e.tsMs)))
+                            .append("  ").append(e.type).append("  ");
+                    if ("OUTAGE".equals(e.type)) {
+                        try {
+                            sb.append("uitval ").append(OutageLog.fmtDuration(
+                                    Long.parseLong(e.detail.trim())));
+                        } catch (Exception ex) { sb.append(e.detail); }
+                    } else {
+                        sb.append(e.detail);
+                    }
+                }
+            }
+            outageView.setText(sb.toString());
+        }
+        updateRegellogView();
+    }
+
+    private void updateRegellogView() {
+        if (regellogView == null) return;
+        final java.io.File dir = getFilesDir();
+        io.execute(new Runnable() {
+            public void run() {
+                long now = System.currentTimeMillis();
+                java.util.List<Regellog.Row> rows =
+                        Regellog.readRows(dir, now - 24L * 3600000, now);
+                Regellog.Summary s24 = Regellog.summarize(
+                        rows, now - 24L * 3600000, now);
+                java.util.Calendar cal = java.util.Calendar.getInstance(TZ);
+                cal.setTimeInMillis(now);
+                cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
+                cal.set(java.util.Calendar.MINUTE, 0);
+                cal.set(java.util.Calendar.SECOND, 0);
+                cal.set(java.util.Calendar.MILLISECOND, 0);
+                Regellog.Summary today = Regellog.summarize(
+                        rows, cal.getTimeInMillis(), now);
+                final String text = "Laatste 24 uur: " + fmtSummary(s24)
+                        + "\nVandaag: " + fmtSummary(today);
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (regellogView != null) regellogView.setText(text);
+                    }
+                });
+            }
+        });
+    }
+
+    private String fmtSummary(Regellog.Summary s) {
+        if (s.cycles == 0) return "nog geen actieve cycli gelogd";
+        return String.format(Locale.ROOT,
+                "%d cycli, gem. |net| %.0f W, import %.0f Wh, export %.0f Wh, "
+                        + "%.0f%% binnen \u00b150 W, gem. SOC %.0f%%",
+                s.cycles, s.avgAbsNetW, s.importWh, s.exportWh,
+                s.pctWithin50, s.avgSocPct);
+    }
+
+    private void shareRegellog(int daysAgo) {
+        long ts = System.currentTimeMillis() - daysAgo * 24L * 3600000;
+        String name = Regellog.fileNameFor(ts);
+        java.io.File f = new java.io.File(getFilesDir(), name);
+        if (!f.exists() || f.length() == 0) {
+            logTest("Regellog: " + name + " bestaat nog niet of is leeg.");
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/csv");
+        i.putExtra(Intent.EXTRA_SUBJECT, "Zendure planner " + name);
+        i.putExtra(Intent.EXTRA_STREAM, RegellogProvider.uriFor(name));
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivity(Intent.createChooser(i, "Regellog delen"));
+    }
+
+    private void shareOutageLog() {
+        String text = AppLog.readEventsText(this);
+        String crash = AppLog.readCrashText(this);
+        if (!crash.isEmpty()) text += "\n\nLaatste crash-stacktrace:\n" + crash;
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_SUBJECT, "Zendure planner uitvallog");
+        i.putExtra(Intent.EXTRA_TEXT, text);
+        startActivity(Intent.createChooser(i, "Uitvallog delen"));
+    }
+
+    private void logTest(final String line) {
+        final String stamped = fmtClockSec(System.currentTimeMillis()) + "  " + line;
+        synchronized (testLog) { testLog.append(stamped).append('\n'); }
+        ui.post(new Runnable() {
+            public void run() {
+                if (testLogView != null) {
+                    synchronized (testLog) { testLogView.setText(testLog.toString()); }
+                }
+                updateTestsView();
+            }
+        });
+    }
+
+    private void shareTestLog() {
+        String text;
+        synchronized (testLog) { text = testLog.toString(); }
+        if (text.isEmpty()) text = "(logboek leeg)";
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_SUBJECT, "Zendure planner testlogboek");
+        i.putExtra(Intent.EXTRA_TEXT, text);
+        startActivity(Intent.createChooser(i, "Logboek delen"));
+    }
+
+    private void setTestUiRunning(final boolean running, final boolean control) {
+        ui.post(new Runnable() {
+            public void run() { updateTestsView(); }
+        });
+    }
+
+    /** Start een test op een eigen thread; eindigt altijd met 0 W (bij sturing). */
+    private void startTestThread(final String name, final boolean control,
+                                 final Runnable body) {
+        if (testRunning) { logTest(name + ": niet gestart, er loopt al een test."); return; }
+        testRunning = true;
+        testStopRequested = false;
+        testStopReason = "";
+        setTestUiRunning(true, control);
+        new Thread(new Runnable() {
+            public void run() {
+                logTest("=== " + name + " gestart ===");
+                try {
+                    body.run();
+                } catch (Exception e) {
+                    logTest(name + " afgebroken door fout: " + e.getMessage());
+                } finally {
+                    if (control) {
+                        try { sendCommand(0, "einde test"); }
+                        catch (Exception e) {
+                            logTest("WAARSCHUWING: 0 W aan einde mislukt: " + e.getMessage());
+                        }
+                    }
+                    logTest("=== " + name + " klaar ===");
+                    testRunning = false;
+                    setTestUiRunning(false, false);
+                }
+            }
+        }, "zendure-test").start();
+    }
+
+    private void requestTestStop(String reason) {
+        if (!testRunning) return;
+        testStopRequested = true;
+        testStopReason = reason;
+        logTest("Stop aangevraagd: " + reason + " — 0 W wordt gestuurd.");
+        new Thread(new Runnable() {
+            public void run() {
+                try { sendCommand(0, "stop"); }
+                catch (Exception e) {
+                    logTest("WAARSCHUWING: 0 W bij stop mislukt: " + e.getMessage());
+                }
+            }
+        }, "zendure-stop").start();
+    }
+
+    private void emergencyStop() {
+        final long t0 = System.currentTimeMillis();
+        logTest("NOODSTOP ingedrukt.");
+        prefs.edit().putBoolean("control_enabled", false).apply();
+        ControlService.stop(this);
+        AppLog.appendEvent(this, "INFO", "noodstop ingedrukt");
+        requestTestStop("noodstop");
+        new Thread(new Runnable() {
+            public void run() {
+                // Verifieer: vermogen moet binnen enkele seconden naar ~0 zakken.
+                for (int i = 0; i < 5; i++) {
+                    sleepInterruptible(1000);
+                    try {
+                        Zendure z = readZendureRaw();
+                        double net = z.netPowerW();
+                        logTest(String.format(Locale.ROOT,
+                                "noodstop-controle +%d s: gemeten %.0f W (SOC %.0f%%)",
+                                (System.currentTimeMillis() - t0) / 1000, net, z.socPercent));
+                        if (!Double.isNaN(net) && Math.abs(net) < 20) {
+                            logTest("Noodstop geslaagd: vermogen is naar ~0 W gezakt.");
+                            return;
+                        }
+                    } catch (Exception e) {
+                        logTest("noodstop-controle mislukt: " + e.getMessage());
+                    }
+                }
+                logTest("WAARSCHUWING: vermogen na noodstop nog niet ~0 W. "
+                        + "Controleer de Zendure-app / schakel HEMS uit.");
+            }
+        }, "zendure-noodstop-check").start();
+    }
+
+    private boolean sleepInterruptible(long ms) {
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            if (testStopRequested) return false;
+            try { Thread.sleep(Math.min(200, end - System.currentTimeMillis())); }
+            catch (InterruptedException e) { return false; }
+        }
+        return !testStopRequested;
+    }
+
+    private String zendureIp() { return prefs.getString("zendure_ip", "").trim(); }
+    private String zendureSn() {
+        String sn = prefs.getString("zendure_sn", "");
+        return sn == null ? "" : sn.trim();
+    }
+
+    private Zendure readZendureRaw() throws Exception {
+        Http.Resp r = Http.get(Zendure.url(zendureIp()), null);
+        if (r.code >= 400) throw new Exception("HTTP " + r.code + " bij uitlezen");
+        Zendure z = Zendure.parse(r.body);
+        z.fetchedAtMs = System.currentTimeMillis();
+        if (z.sn != null && !z.sn.equals(zendureSn()))
+            prefs.edit().putString("zendure_sn", z.sn).apply();
+        return z;
+    }
+
+    /** Stuurt een commando (cap 800 W) en logt HTTP-code + antwoord. */
+    private void sendCommand(int watts, String why) throws Exception {
+        String ip = zendureIp();
+        if (ip.isEmpty()) throw new Exception("geen Zendure-IP ingesteld");
+        String sn = zendureSn();
+        int w = Control.capWatts(watts);
+        String json = Control.commandJson(sn, w);
+        Http.Resp r = Http.postJson(Control.writeUrl(ip), json, null);
+        logTest(String.format(Locale.ROOT, "commando %+d W (%s) -> HTTP %d %s",
+                w, why, r.code, snippet(r.body)));
+        if (r.code >= 400) throw new Exception("HTTP " + r.code + " bij schrijven");
+    }
+
+    private String snippet(String body) {
+        if (body == null) return "";
+        String b = body.trim().replace('\n', ' ');
+        return b.length() > 160 ? b.substring(0, 160) + "…" : b;
+    }
+
+    private void runConnectionTest() {
+        startTestThread("Verbindingstest", false, new Runnable() {
+            public void run() {
+                String p1Ip = prefs.getString("p1_ip", "").trim();
+                if (p1Ip.isEmpty()) logTest("P1: geen IP ingesteld.");
+                else {
+                    try {
+                        Http.Resp r = Http.get(P1.url(p1Ip), null);
+                        P1 p = P1.parse(r.body);
+                        logTest(String.format(Locale.ROOT,
+                                "P1 (%s): HTTP %d, active_power_w=%.0f W (%s), ruw: %s",
+                                p1Ip, r.code, p.activePowerW,
+                                p.activePowerW >= 0 ? "afname" : "teruglevering",
+                                snippet(r.body)));
+                    } catch (Exception e) { logTest("P1 onbereikbaar: " + e.getMessage()); }
+                }
+                String smIp = prefs.getString("solar_meter_ip", "").trim();
+                if (smIp.isEmpty()) logTest("Zonne-meter: geen IP ingesteld.");
+                else {
+                    try {
+                        Http.Resp r = Http.get(P1.url(smIp), null);
+                        P1 m = P1.parse(r.body);
+                        logTest(String.format(Locale.ROOT,
+                                "Zonne-meter (%s): HTTP %d, active_power_w=%.0f W opbrengst, ruw: %s",
+                                smIp, r.code, m.activePowerW, snippet(r.body)));
+                    } catch (Exception e) {
+                        logTest("Zonne-meter onbereikbaar: " + e.getMessage());
+                    }
+                }
+                if (zendureIp().isEmpty()) logTest("Zendure: geen IP ingesteld.");
+                else {
+                    try {
+                        Http.Resp r = Http.get(Zendure.url(zendureIp()), null);
+                        Zendure z = Zendure.parse(r.body);
+                        if (z.sn != null) prefs.edit().putString("zendure_sn", z.sn).apply();
+                        logTest(String.format(Locale.ROOT,
+                                "Zendure (%s): HTTP %d, %s, sn=%s, acMode=%d, "
+                                + "inputLimit=%d, outputLimit=%d, smartMode=%d, ruw: %s",
+                                zendureIp(), r.code, z.describe(),
+                                z.sn == null ? "(geen sn-veld)" : z.sn,
+                                z.acMode, z.inputLimitW, z.outputLimitW, z.smartMode,
+                                snippet(r.body)));
+                    } catch (Exception e) {
+                        logTest("Zendure onbereikbaar: " + e.getMessage());
+                    }
+                }
+            }
+        });
+    }
 
     private boolean anyFinite(double[] v) {
         for (double x : v) if (!Double.isNaN(x)) return true;
