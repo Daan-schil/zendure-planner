@@ -1,0 +1,5 @@
+toolchain/
+app/build/
+local.properties
+*.keystore
+*.apk
